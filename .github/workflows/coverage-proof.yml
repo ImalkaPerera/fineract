@@ -114,7 +114,7 @@ jobs:
         run: |
           for f in Currency.feature Client.feature ClientChargeOwnership.feature; do
             ./gradlew --no-daemon --console=plain :fineract-e2e-tests-runner:cucumber \
-              -Pcucumber.features="fineract-e2e-tests-runner/src/test/resources/features/$f" $GRADLE_SKIP
+              -Pcucumber.features="src/test/resources/features/$f" $GRADLE_SKIP
           done
 
       - name: Dump coverage after the Cucumber tests
