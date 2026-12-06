@@ -1,0 +1,412 @@
+# Full-scale proof of concept for the test coverage FSIP: measure unit, integration
+# and end-to-end coverage of every module in CI. It is not part of the normal build.
+name: Coverage full run
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - fsip-coverage-full
+
+permissions:
+  contents: read
+
+env:
+  JACOCO_VERSION: '0.8.16'
+  IMAGE_NAME: fineract
+  BASE_URL: https://localhost:8443
+  TEST_USERNAME: mifos
+  TEST_PASSWORD: password
+  TEST_STRONG_PASSWORD: A1b2c3d4e5f$
+  TEST_TENANT_ID: default
+  INITIALIZATION_ENABLED: true
+  EVENT_VERIFICATION_ENABLED: true
+  EVENT_FAILURE_DIAGNOSTICS_ENABLED: true
+  ACTIVEMQ_BROKER_URL: tcp://localhost:61616
+  ACTIVEMQ_TOPIC_NAME: events
+  TZ: Asia/Kolkata
+  GRADLE_SKIP: >-
+    -x checkstyleJmh -x checkstyleMain -x checkstyleTest -x spotlessCheck -x spotlessApply
+    -x spotbugsMain -x spotbugsTest -x javadoc -x javadocJar -x modernizer -x buildJavaSdk
+
+jobs:
+  e2e:
+    name: E2E shard ${{ matrix.shard_index }} of 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard_index: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    env:
+      COMPOSE_FILE: docker-compose-postgresql-test-activemq.yml
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: '25'
+          distribution: 'zulu'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Apply Gradle memory budget
+        uses: ./.github/actions/gradle-memory-budget
+        with:
+          max-heap: '4g'
+          workers-max: '2'
+
+      - name: Build the generated SDKs
+        run: |
+          ./gradlew :fineract-avro-schemas:buildJavaSdk
+          ./gradlew :fineract-client:buildJavaSdk
+          ./gradlew :fineract-client-feign:buildJavaSdk
+
+      - name: Split feature files into shards
+        run: |
+          chmod +x scripts/split-features.sh
+          ./scripts/split-features.sh 20 ${{ matrix.shard_index }}
+
+      - name: Build the image
+        run: ./gradlew --no-daemon --console=plain :fineract-provider:jibDockerBuild -Djib.to.image=$IMAGE_NAME -x test -x cucumber $GRADLE_SKIP
+
+      - name: Download JaCoCo agent and command line tool
+        run: |
+          mkdir -p jacoco out
+          base=https://repo1.maven.org/maven2/org/jacoco
+          curl -fsSL -o jacoco/jacocoagent.jar "$base/org.jacoco.agent/$JACOCO_VERSION/org.jacoco.agent-$JACOCO_VERSION-runtime.jar"
+          curl -fsSL -o jacoco/jacococli.jar "$base/org.jacoco.cli/$JACOCO_VERSION/org.jacoco.cli-$JACOCO_VERSION-nodeps.jar"
+
+      - name: Attach the agent to the Fineract server
+        run: |
+          opts=$(grep '^JAVA_TOOL_OPTIONS=' config/docker/env/fineract-common.env | head -1 | sed 's/^JAVA_TOOL_OPTIONS=//; s/^"//; s/"$//')
+          echo "JAVA_TOOL_OPTIONS=\"$opts -javaagent:/jacoco/jacocoagent.jar=output=tcpserver,address=*,port=6300,includes=org.apache.fineract.*\"" > config/docker/env/coverage.env
+          cat > coverage-override.yml <<'YML'
+          services:
+            fineract:
+              env_file:
+                - ./config/docker/env/coverage.env
+              volumes:
+                - ${PWD}/jacoco/jacocoagent.jar:/jacoco/jacocoagent.jar:ro
+              ports:
+                - "127.0.0.1:6300:6300"
+          YML
+
+      - name: Start the Fineract stack
+        run: docker compose -f "$COMPOSE_FILE" -f coverage-override.yml up -d
+
+      - name: Wait for the server
+        run: |
+          timeout 600 bash -c 'until docker ps --filter "health=healthy" --filter "name=fineract" --format "{{.Status}}" | grep -q "healthy"; do
+            if docker ps --filter "name=fineract" --format "{{.Status}}" | grep -q "unhealthy"; then
+              docker ps -a; docker logs $(docker ps -q --filter name=fineract) || true; exit 1
+            fi
+            sleep 5
+          done'
+          curl -f -k --retry 30 --retry-all-errors --connect-timeout 10 --retry-delay 10 \
+            https://localhost:8443/fineract-provider/actuator/health
+
+      - name: Dump coverage after startup
+        run: java -jar jacoco/jacococli.jar dump --address localhost --port 6300 --destfile out/boot-${{ matrix.shard_index }}.exec
+
+      - name: Run the features of this shard
+        run: |
+          failed=0; ran=0
+          while IFS= read -r feature_file || [ -n "$feature_file" ]; do
+            [ -z "$feature_file" ] && continue
+            ran=$((ran + 1))
+            echo "::group::$feature_file"
+            if ! ./gradlew --no-daemon --console=plain :fineract-e2e-tests-runner:cucumber \
+                -Pcucumber.features="$feature_file" -x allureReport $GRADLE_SKIP; then
+              failed=$((failed + 1))
+              echo "::warning::Failed: $feature_file"
+            fi
+            echo "::endgroup::"
+          done < feature_shard_${{ matrix.shard_index }}.txt
+          echo "features run: $ran, failed: $failed" | tee out/status-${{ matrix.shard_index }}.txt
+
+      - name: Dump coverage after the Cucumber tests
+        if: always()
+        run: java -jar jacoco/jacococli.jar dump --address localhost --port 6300 --destfile out/e2e-${{ matrix.shard_index }}.exec
+
+      - name: Upload coverage data
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cov-e2e-${{ matrix.shard_index }}
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Clean up
+        if: always()
+        run: docker compose -f "$COMPOSE_FILE" -f coverage-override.yml down -v || true
+
+  integration:
+    name: Unit and integration tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      COMPOSE_FILE: docker-compose-postgresql-test.yml
+      AWS_ENDPOINT_URL: http://localhost:4566
+      AWS_ACCESS_KEY_ID: localstack
+      AWS_SECRET_ACCESS_KEY: localstack
+      AWS_REGION: us-east-1
+      FINERACT_REPORT_EXPORT_S3_ENABLED: true
+      FINERACT_REPORT_EXPORT_S3_BUCKET_NAME: fineract-reports
+      FINERACT_TEST_EXTERNAL_HOST: host.docker.internal
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: '25'
+          distribution: 'zulu'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Apply Gradle memory budget
+        uses: ./.github/actions/gradle-memory-budget
+        with:
+          max-heap: '4g'
+          workers-max: '2'
+
+      - name: Build the generated SDKs
+        run: |
+          ./gradlew :fineract-avro-schemas:buildJavaSdk
+          ./gradlew :fineract-client:buildJavaSdk
+          ./gradlew :fineract-client-feign:buildJavaSdk
+
+      - name: Build the image
+        run: ./gradlew --no-daemon --console=plain :fineract-provider:jibDockerBuild -Djib.to.image=$IMAGE_NAME -x test -x cucumber $GRADLE_SKIP
+
+      - name: Download JaCoCo agent and command line tool
+        run: |
+          mkdir -p jacoco
+          base=https://repo1.maven.org/maven2/org/jacoco
+          curl -fsSL -o jacoco/jacocoagent.jar "$base/org.jacoco.agent/$JACOCO_VERSION/org.jacoco.agent-$JACOCO_VERSION-runtime.jar"
+          curl -fsSL -o jacoco/jacococli.jar "$base/org.jacoco.cli/$JACOCO_VERSION/org.jacoco.cli-$JACOCO_VERSION-nodeps.jar"
+
+      - name: Attach the agent to the Fineract server
+        run: |
+          opts=$(grep '^JAVA_TOOL_OPTIONS=' config/docker/env/fineract-common.env | head -1 | sed 's/^JAVA_TOOL_OPTIONS=//; s/^"//; s/"$//')
+          echo "JAVA_TOOL_OPTIONS=\"$opts -javaagent:/jacoco/jacocoagent.jar=output=tcpserver,address=*,port=6300,includes=org.apache.fineract.*\"" > config/docker/env/coverage.env
+          cat > coverage-override.yml <<'YML'
+          services:
+            fineract:
+              env_file:
+                - ./config/docker/env/coverage.env
+              volumes:
+                - ${PWD}/jacoco/jacocoagent.jar:/jacoco/jacocoagent.jar:ro
+              ports:
+                - "127.0.0.1:6300:6300"
+          YML
+
+      - name: Start dependencies
+        run: docker compose -f "$COMPOSE_FILE" up -d db localstack mock-oauth2-server
+
+      - name: Initialise LocalStack
+        run: |
+          timeout 120 bash -c 'until docker compose -f "$COMPOSE_FILE" exec -T localstack awslocal s3api head-bucket --bucket fineract-reports >/dev/null 2>&1 || docker compose -f "$COMPOSE_FILE" exec -T localstack awslocal s3api create-bucket --bucket fineract-reports; do
+            sleep 5
+          done'
+
+      - name: Start Fineract
+        run: docker compose -f "$COMPOSE_FILE" -f coverage-override.yml up -d fineract
+
+      - name: Wait for Fineract to be ready
+        run: curl -f -k --retry 60 --retry-all-errors --connect-timeout 30 --retry-delay 30 https://localhost:8443/fineract-provider/actuator/health
+
+      - name: Dump coverage after startup
+        run: java -jar jacoco/jacococli.jar dump --address localhost --port 6300 --destfile jacoco/boot.exec
+
+      - name: Run the Cucumber tests inside fineract-provider
+        run: ./gradlew --no-daemon --console=plain cucumber --continue -x :fineract-e2e-tests-runner:cucumber $GRADLE_SKIP || echo "::warning::some provider Cucumber tests failed"
+
+      - name: Run the unit and integration tests, restarting the server for each login mode
+        run: |
+          DC="docker compose -f $COMPOSE_FILE -f coverage-override.yml"
+          dump() { java -jar jacoco/jacococli.jar dump --address localhost --port 6300 --destfile "jacoco/$1.exec"; ls -l "jacoco/$1.exec"; }
+          wait_for_fineract() {
+            curl -f -k --retry 60 --retry-all-errors --connect-timeout 30 --retry-delay 30 https://localhost:8443/fineract-provider/actuator/health
+          }
+          configure_sms_gateway_host() {
+            $DC exec -T db sh -lc 'PGPASSWORD="$POSTGRES_PASSWORD" psql -U "$POSTGRES_USER" -d fineract_default -c "UPDATE c_external_service_properties SET value = '\''host.docker.internal'\'' WHERE name = '\''host_name'\'' AND external_service_id = (SELECT id FROM c_external_service WHERE name = '\''MESSAGE_GATEWAY'\'')"'
+          }
+          configure_twofactor_smtp_host() {
+            $DC exec -T db sh -lc 'PGPASSWORD="$POSTGRES_PASSWORD" psql -U "$POSTGRES_USER" -d fineract_default -c "UPDATE c_external_service_properties SET value = '\''host.docker.internal'\'' WHERE name = '\''host'\'' AND external_service_id = (SELECT id FROM c_external_service WHERE name = '\''SMTP_Email_Account'\'')"'
+          }
+          # Dump the coverage before each restart: a new server starts with empty counters.
+          recreate_fineract_with_auth_mode() {
+            dump "$1"
+            docker compose -f "$COMPOSE_FILE" -f coverage-override.yml -f "$2" up -d --force-recreate fineract
+            wait_for_fineract
+          }
+          run_gradle() {
+            ./gradlew --no-daemon --console=plain "$@" --continue -x buildJavaSdk || echo "::warning::Tests failed: $*"
+          }
+
+          configure_sms_gateway_host
+          echo "::group::basic authentication"
+          run_gradle test jacocoTestReport -x :twofactor-tests:test -x :oauth2-tests:test -x :oauth2-twofactor-tests:test -x :fineract-e2e-tests-runner:test -x checkstyleMain -x checkstyleTest -x spotlessCheck -x spotbugsMain -x spotbugsTest -x javadoc -x modernizer
+          echo "::endgroup::"
+
+          echo "::group::two-factor"
+          recreate_fineract_with_auth_mode it-basic docker-compose-twofactor-test.yml
+          configure_twofactor_smtp_host
+          run_gradle :twofactor-tests:test
+          echo "::endgroup::"
+
+          echo "::group::oauth2"
+          recreate_fineract_with_auth_mode it-twofactor docker-compose-oauth2-test.yml
+          run_gradle :oauth2-tests:test
+          echo "::endgroup::"
+
+          echo "::group::oauth2 and two-factor"
+          recreate_fineract_with_auth_mode it-oauth2 docker-compose-oauth2-twofactor-test.yml
+          configure_twofactor_smtp_host
+          run_gradle :oauth2-twofactor-tests:test
+          echo "::endgroup::"
+
+          dump it-oauth2-twofactor
+
+      - name: Pack the unit test coverage data
+        if: always()
+        run: |
+          find . -path '*/build/jacoco/*.exec' -not -path './jacoco/*' | tar -czf jacoco/unit-exec.tgz -T -
+          ls -l jacoco
+
+      - name: Upload coverage data
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cov-it
+          path: |
+            jacoco/boot.exec
+            jacoco/it-*.exec
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload unit test coverage data
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cov-unit
+          path: jacoco/unit-exec.tgz
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Clean up
+        if: always()
+        run: docker compose -f "$COMPOSE_FILE" -f coverage-override.yml down -v || true
+
+  report:
+    name: Merged report
+    needs: [e2e, integration]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: '25'
+          distribution: 'zulu'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Apply Gradle memory budget
+        uses: ./.github/actions/gradle-memory-budget
+        with:
+          max-heap: '4g'
+          workers-max: '2'
+
+      - name: Build the classes
+        run: |
+          ./gradlew :fineract-avro-schemas:buildJavaSdk
+          ./gradlew :fineract-client:buildJavaSdk
+          ./gradlew :fineract-client-feign:buildJavaSdk
+          ./gradlew --console=plain classes $GRADLE_SKIP
+
+      - name: Download coverage data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cov-*
+          path: cov
+
+      - name: Download the JaCoCo command line tool
+        run: |
+          mkdir -p jacoco
+          curl -fsSL -o jacoco/jacococli.jar "https://repo1.maven.org/maven2/org/jacoco/org.jacoco.cli/$JACOCO_VERSION/org.jacoco.cli-$JACOCO_VERSION-nodeps.jar"
+
+      - name: Merge and report
+        run: |
+          cli="java -jar jacoco/jacococli.jar"
+          excluded='^(fineract-client|fineract-client-feign|fineract-avro-schemas|fineract-doc|fineract-war|fineract-e2e-tests-core|fineract-e2e-tests-runner|integration-tests|twofactor-tests|oauth2-tests|oauth2-twofactor-tests|fineract-testcontainers-support|fineract-command-test|custom)$'
+          mkdir -p m xml unit
+          find cov -name '*.exec' | sort > exec-files.txt
+          : > exec-sizes.txt
+          while read -r f; do echo "$(basename "$f") $(stat -c %s "$f")" >> exec-sizes.txt; done < exec-files.txt
+          # startup, integration and end-to-end data from every server run
+          $cli merge $(find cov -name 'boot*.exec') --destfile m/boot.exec
+          $cli merge $(find cov -name 'e2e-*.exec') --destfile m/e2e.exec
+          $cli merge $(find cov -name 'it-*.exec') --destfile m/it.exec
+          # unit test data of the modules that are measured
+          for t in cov/cov-unit/unit-exec.tgz; do [ -f "$t" ] && tar -xzf "$t" -C unit; done
+          : > unit-files.txt
+          for d in unit/*/; do
+            m=$(basename "$d")
+            if ! echo "$m" | grep -Eq "$excluded"; then ls "$d"build/jacoco/*.exec 2>/dev/null >> unit-files.txt || true; fi
+          done
+          $cli merge $(cat unit-files.txt) --destfile m/unit.exec
+          : > mismatches.txt
+          for dir in */build/classes/java/main; do
+            m=${dir%%/*}
+            echo "$m" | grep -Eq "$excluded" && continue
+            mkdir -p xml/$m
+            for s in boot it e2e unit; do
+              $cli report m/$s.exec --classfiles "$dir" --xml xml/$m/$s.xml 2>> mismatches.txt
+            done
+            if ls unit/$m/build/jacoco/*.exec >/dev/null 2>&1; then
+              $cli merge unit/$m/build/jacoco/*.exec --destfile m/own-$m.exec
+              $cli report m/own-$m.exec --classfiles "$dir" --xml xml/$m/own.xml 2>> mismatches.txt
+            fi
+          done
+          python3 .github/coverage-proof/report_full.py xml exec-sizes.txt | tee coverage-summary.md >> "$GITHUB_STEP_SUMMARY"
+          echo "Class mismatch warnings: $(grep -c 'does not match' mismatches.txt || true)" | tee -a coverage-summary.md >> "$GITHUB_STEP_SUMMARY"
+          for n in cov/cov-e2e-*/status-*.txt; do echo "$n: $(cat $n)"; done | tee -a coverage-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-full-report
+          path: |
+            coverage-summary.md
+            exec-sizes.txt
+            mismatches.txt
+            xml/
+          if-no-files-found: ignore
+          retention-days: 14
