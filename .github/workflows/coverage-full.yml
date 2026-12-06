@@ -60,7 +60,7 @@ jobs:
       - name: Apply Gradle memory budget
         uses: ./.github/actions/gradle-memory-budget
         with:
-          max-heap: '4g'
+          max-heap: '8g'
           workers-max: '2'
 
       - name: Build the generated SDKs
@@ -182,7 +182,7 @@ jobs:
       - name: Apply Gradle memory budget
         uses: ./.github/actions/gradle-memory-budget
         with:
-          max-heap: '4g'
+          max-heap: '8g'
           workers-max: '2'
 
       - name: Build the generated SDKs
@@ -340,7 +340,7 @@ jobs:
       - name: Apply Gradle memory budget
         uses: ./.github/actions/gradle-memory-budget
         with:
-          max-heap: '4g'
+          max-heap: '8g'
           workers-max: '2'
 
       - name: Build the classes
