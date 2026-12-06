@@ -52,8 +52,20 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
+      - name: Apply Gradle memory budget
+        uses: ./.github/actions/gradle-memory-budget
+        with:
+          max-heap: '8g'
+          workers-max: '2'
+
+      - name: Build the generated SDKs
+        run: |
+          ./gradlew :fineract-avro-schemas:buildJavaSdk
+          ./gradlew :fineract-client:buildJavaSdk
+          ./gradlew :fineract-client-feign:buildJavaSdk
+
       - name: Unit tests of fineract-charge with coverage
-        run: ./gradlew --no-daemon --console=plain :fineract-charge:test :fineract-charge:jacocoTestReport $GRADLE_SKIP
+        run: ./gradlew --console=plain :fineract-charge:test :fineract-charge:jacocoTestReport $GRADLE_SKIP
 
       - name: Build the image
         run: ./gradlew --no-daemon --console=plain :fineract-provider:jibDockerBuild -Djib.to.image=$IMAGE_NAME -x test -x cucumber $GRADLE_SKIP
@@ -148,4 +160,4 @@ jobs:
 
       - name: Clean up
         if: always()
-        run: docker compose -f "$COMPOSE_FILE" -f coverage-override.yml down -v
+        run: docker compose -f "$COMPOSE_FILE" -f coverage-override.yml down -v || true
