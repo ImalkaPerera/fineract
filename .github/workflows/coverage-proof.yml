@@ -1,0 +1,151 @@
+# Proof of concept for the test coverage FSIP: measure unit and end-to-end
+# coverage of one module in CI. It is not part of the normal build.
+name: Coverage proof of concept
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - fsip-coverage-proof
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    env:
+      JACOCO_VERSION: '0.8.16'
+      IMAGE_NAME: fineract
+      COMPOSE_FILE: docker-compose-postgresql-test-activemq.yml
+      BASE_URL: https://localhost:8443
+      TEST_USERNAME: mifos
+      TEST_PASSWORD: password
+      TEST_STRONG_PASSWORD: A1b2c3d4e5f$
+      TEST_TENANT_ID: default
+      INITIALIZATION_ENABLED: true
+      EVENT_VERIFICATION_ENABLED: true
+      EVENT_FAILURE_DIAGNOSTICS_ENABLED: true
+      ACTIVEMQ_BROKER_URL: tcp://localhost:61616
+      ACTIVEMQ_TOPIC_NAME: events
+      TZ: Asia/Kolkata
+      GRADLE_SKIP: >-
+        -x checkstyleJmh -x checkstyleMain -x checkstyleTest -x spotlessCheck -x spotlessApply
+        -x spotbugsMain -x spotbugsTest -x javadoc -x javadocJar -x modernizer -x buildJavaSdk
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: '25'
+          distribution: 'zulu'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Unit tests of fineract-charge with coverage
+        run: ./gradlew --no-daemon --console=plain :fineract-charge:test :fineract-charge:jacocoTestReport $GRADLE_SKIP
+
+      - name: Build the image
+        run: ./gradlew --no-daemon --console=plain :fineract-provider:jibDockerBuild -Djib.to.image=$IMAGE_NAME -x test -x cucumber $GRADLE_SKIP
+
+      - name: Download JaCoCo agent and command line tool
+        run: |
+          mkdir -p jacoco
+          base=https://repo1.maven.org/maven2/org/jacoco
+          curl -fsSL -o jacoco/jacocoagent.jar "$base/org.jacoco.agent/$JACOCO_VERSION/org.jacoco.agent-$JACOCO_VERSION-runtime.jar"
+          curl -fsSL -o jacoco/jacococli.jar "$base/org.jacoco.cli/$JACOCO_VERSION/org.jacoco.cli-$JACOCO_VERSION-nodeps.jar"
+
+      - name: Attach the agent to the Fineract server
+        run: |
+          # Append the agent to the options the server already uses.
+          opts=$(grep '^JAVA_TOOL_OPTIONS=' config/docker/env/fineract-common.env | head -1 | sed 's/^JAVA_TOOL_OPTIONS=//; s/^"//; s/"$//')
+          echo "JAVA_TOOL_OPTIONS=\"$opts -javaagent:/jacoco/jacocoagent.jar=output=tcpserver,address=*,port=6300,includes=org.apache.fineract.*\"" > config/docker/env/coverage.env
+          cat > coverage-override.yml <<'YML'
+          services:
+            fineract:
+              env_file:
+                - ./config/docker/env/coverage.env
+              volumes:
+                - ${PWD}/jacoco/jacocoagent.jar:/jacoco/jacocoagent.jar:ro
+              ports:
+                - "127.0.0.1:6300:6300"
+          YML
+
+      - name: Start the Fineract stack
+        run: docker compose -f "$COMPOSE_FILE" -f coverage-override.yml up -d
+
+      - name: Wait for the server
+        run: |
+          timeout 600 bash -c 'until docker ps --filter "health=healthy" --filter "name=fineract" --format "{{.Status}}" | grep -q "healthy"; do
+            if docker ps --filter "name=fineract" --format "{{.Status}}" | grep -q "unhealthy"; then
+              docker ps -a; docker logs $(docker ps -q --filter name=fineract) || true; exit 1
+            fi
+            sleep 5
+          done'
+          curl -f -k --retry 30 --retry-all-errors --connect-timeout 10 --retry-delay 10 \
+            https://localhost:8443/fineract-provider/actuator/health
+
+      - name: Dump coverage after startup
+        run: java -jar jacoco/jacococli.jar dump --address localhost --port 6300 --destfile jacoco/boot.exec
+
+      - name: Run a few Cucumber features
+        run: |
+          for f in Currency.feature Client.feature ClientChargeOwnership.feature; do
+            ./gradlew --no-daemon --console=plain :fineract-e2e-tests-runner:cucumber \
+              -Pcucumber.features="fineract-e2e-tests-runner/src/test/resources/features/$f" $GRADLE_SKIP
+          done
+
+      - name: Dump coverage after the Cucumber tests
+        run: java -jar jacoco/jacococli.jar dump --address localhost --port 6300 --destfile jacoco/cuke.exec
+
+      - name: Build the per-suite report
+        run: |
+          classes=fineract-charge/build/classes/java/main
+          cli="java -jar jacoco/jacococli.jar report"
+          $cli fineract-charge/build/jacoco/test.exec --classfiles $classes --xml jacoco/unit.xml
+          $cli jacoco/boot.exec --classfiles $classes --xml jacoco/boot.xml
+          $cli jacoco/cuke.exec --classfiles $classes --xml jacoco/cuke.xml
+          python3 .github/coverage-proof/report.py jacoco/unit.xml jacoco/boot.xml jacoco/cuke.xml | tee coverage-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage data
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-proof
+          path: |
+            coverage-summary.md
+            jacoco/*.exec
+            jacoco/*.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Collect server logs
+        if: failure()
+        run: |
+          mkdir -p ci-logs
+          docker compose -f "$COMPOSE_FILE" -f coverage-override.yml logs --no-color --timestamps > ci-logs/docker-compose.log 2>&1 || true
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-proof-logs
+          path: |
+            ci-logs/
+            **/build/reports/tests/
+          if-no-files-found: ignore
+          retention-days: 5
+
+      - name: Clean up
+        if: always()
+        run: docker compose -f "$COMPOSE_FILE" -f coverage-override.yml down -v
