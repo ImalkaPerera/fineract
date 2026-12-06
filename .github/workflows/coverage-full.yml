@@ -69,12 +69,22 @@ jobs:
           ./gradlew :fineract-client:buildJavaSdk
           ./gradlew :fineract-client-feign:buildJavaSdk
 
+      - name: Stop Gradle and lower the memory budget for the rest of the job
+        run: ./gradlew --stop
+
+      - name: Apply the lower Gradle memory budget
+        uses: ./.github/actions/gradle-memory-budget
+        with:
+          max-heap: '4g'
+          workers-max: '2'
+
       - name: Split feature files into shards
         run: |
           chmod +x scripts/split-features.sh
           ./scripts/split-features.sh 20 ${{ matrix.shard_index }}
 
       - name: Build the image
+        timeout-minutes: 25
         run: ./gradlew --no-daemon --console=plain :fineract-provider:jibDockerBuild -Djib.to.image=$IMAGE_NAME -x test -x cucumber $GRADLE_SKIP
 
       - name: Download JaCoCo agent and command line tool
@@ -191,7 +201,17 @@ jobs:
           ./gradlew :fineract-client:buildJavaSdk
           ./gradlew :fineract-client-feign:buildJavaSdk
 
+      - name: Stop Gradle and lower the memory budget for the rest of the job
+        run: ./gradlew --stop
+
+      - name: Apply the lower Gradle memory budget
+        uses: ./.github/actions/gradle-memory-budget
+        with:
+          max-heap: '4g'
+          workers-max: '2'
+
       - name: Build the image
+        timeout-minutes: 25
         run: ./gradlew --no-daemon --console=plain :fineract-provider:jibDockerBuild -Djib.to.image=$IMAGE_NAME -x test -x cucumber $GRADLE_SKIP
 
       - name: Download JaCoCo agent and command line tool
