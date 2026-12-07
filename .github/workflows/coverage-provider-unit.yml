@@ -1,0 +1,158 @@
+# Reruns only the fineract-provider unit tests of the full coverage run, with more
+# memory, and merges the result with the other coverage data saved by that run.
+# It is not part of the normal build.
+name: Coverage provider unit rerun
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - fsip-coverage-provider
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  JACOCO_VERSION: '0.8.16'
+  # The full run whose saved coverage data is reused.
+  FULL_RUN_ID: '47750403313'
+  TZ: Asia/Kolkata
+  GRADLE_SKIP: >-
+    -x checkstyleJmh -x checkstyleMain -x checkstyleTest -x spotlessCheck -x spotlessApply
+    -x spotbugsMain -x spotbugsTest -x javadoc -x javadocJar -x modernizer -x buildJavaSdk
+
+jobs:
+  provider-unit:
+    name: Provider unit tests and merged report
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      COMPOSE_FILE: docker-compose-postgresql-test.yml
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: '25'
+          distribution: 'zulu'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Apply Gradle memory budget
+        uses: ./.github/actions/gradle-memory-budget
+        with:
+          max-heap: '8g'
+          workers-max: '2'
+
+      - name: Build the generated SDKs
+        run: |
+          ./gradlew :fineract-avro-schemas:buildJavaSdk
+          ./gradlew :fineract-client:buildJavaSdk
+          ./gradlew :fineract-client-feign:buildJavaSdk
+
+      - name: Stop Gradle and lower the memory budget for the rest of the job
+        run: ./gradlew --stop
+
+      - name: Apply the lower Gradle memory budget
+        uses: ./.github/actions/gradle-memory-budget
+        with:
+          max-heap: '4g'
+          workers-max: '2'
+
+      # With the JaCoCo agent attached, 2 GB was not enough in the full run.
+      - name: Give the fineract-provider tests more memory
+        run: |
+          grep -q "maxHeapSize = '2g'" fineract-provider/build.gradle
+          sed -i "s/maxHeapSize = '2g'/maxHeapSize = '6g'/" fineract-provider/build.gradle
+          grep -n maxHeapSize fineract-provider/build.gradle
+
+      - name: Start the database
+        run: docker compose -f "$COMPOSE_FILE" up -d db
+
+      - name: Run the fineract-provider unit tests
+        run: ./gradlew --no-daemon --console=plain :fineract-provider:test --continue $GRADLE_SKIP || echo "::warning::some fineract-provider unit tests failed"
+
+      - name: Show the new coverage data
+        run: ls -l fineract-provider/build/jacoco/
+
+      - name: Build the classes
+        run: ./gradlew --console=plain classes $GRADLE_SKIP
+
+      - name: Download the coverage data of the full run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cov-*
+          path: cov
+          run-id: ${{ env.FULL_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Download the JaCoCo command line tool
+        run: |
+          mkdir -p jacoco
+          curl -fsSL -o jacoco/jacococli.jar "https://repo1.maven.org/maven2/org/jacoco/org.jacoco.cli/$JACOCO_VERSION/org.jacoco.cli-$JACOCO_VERSION-nodeps.jar"
+
+      - name: Merge and report
+        run: |
+          cli="java -jar jacoco/jacococli.jar"
+          excluded='^(fineract-client|fineract-client-feign|fineract-avro-schemas|fineract-doc|fineract-war|fineract-e2e-tests-core|fineract-e2e-tests-runner|integration-tests|twofactor-tests|oauth2-tests|oauth2-twofactor-tests|fineract-testcontainers-support|fineract-command-test|custom)$'
+          mkdir -p m xml unit
+          tar -xzf cov/cov-unit/unit-exec.tgz -C unit
+          old=unit/fineract-provider/build/jacoco/test.exec
+          new=fineract-provider/build/jacoco/test.exec
+          echo "provider unit data: full run $(stat -c %s "$old") bytes, this run $(stat -c %s "$new") bytes" | tee provider-exec.txt
+          cp "$new" "$old"
+          find cov -name '*.exec' | sort > exec-files.txt
+          : > exec-sizes.txt
+          while read -r f; do echo "$(basename "$f") $(stat -c %s "$f")" >> exec-sizes.txt; done < exec-files.txt
+          $cli merge $(find cov -name 'boot*.exec') --destfile m/boot.exec
+          $cli merge $(find cov -name 'e2e-*.exec') --destfile m/e2e.exec
+          $cli merge $(find cov -name 'it-*.exec') --destfile m/it.exec
+          : > unit-files.txt
+          for d in unit/*/; do
+            m=$(basename "$d")
+            if ! echo "$m" | grep -Eq "$excluded"; then ls "$d"build/jacoco/*.exec 2>/dev/null >> unit-files.txt || true; fi
+          done
+          $cli merge $(cat unit-files.txt) --destfile m/unit.exec
+          : > mismatches.txt
+          for dir in */build/classes/java/main; do
+            m=${dir%%/*}
+            echo "$m" | grep -Eq "$excluded" && continue
+            mkdir -p xml/$m
+            for s in boot it e2e unit; do
+              $cli report m/$s.exec --classfiles "$dir" --xml xml/$m/$s.xml 2>> mismatches.txt
+            done
+            if ls unit/$m/build/jacoco/*.exec >/dev/null 2>&1; then
+              $cli merge unit/$m/build/jacoco/*.exec --destfile m/own-$m.exec
+              $cli report m/own-$m.exec --classfiles "$dir" --xml xml/$m/own.xml 2>> mismatches.txt
+            fi
+          done
+          cat provider-exec.txt > coverage-summary.md
+          python3 .github/coverage-proof/report_full.py xml exec-sizes.txt >> coverage-summary.md
+          echo "Class mismatch warnings: $(grep -c 'does not match' mismatches.txt || true)" >> coverage-summary.md
+          cat coverage-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-provider-report
+          path: |
+            coverage-summary.md
+            exec-sizes.txt
+            mismatches.txt
+            xml/
+            fineract-provider/build/test-results/test/*.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Clean up
+        if: always()
+        run: docker compose -f "$COMPOSE_FILE" down -v || true
