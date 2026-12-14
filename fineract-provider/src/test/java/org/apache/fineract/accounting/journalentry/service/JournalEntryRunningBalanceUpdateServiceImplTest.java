@@ -19,11 +19,13 @@
 package org.apache.fineract.accounting.journalentry.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -40,12 +42,15 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 import org.apache.fineract.accounting.journalentry.data.JournalEntryDataValidator;
 import org.apache.fineract.infrastructure.core.serialization.FromJsonHelper;
-import org.apache.fineract.infrastructure.core.service.database.DatabaseSpecificSQLGenerator;
 import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
 import org.apache.fineract.organisation.office.domain.OfficeRepositoryWrapper;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 
@@ -61,7 +66,6 @@ class JournalEntryRunningBalanceUpdateServiceImplTest {
     private final PreparedStatement statement = mock(PreparedStatement.class);
     private final ResultSet resultSet = mock(ResultSet.class);
     private final JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
-    private final DatabaseSpecificSQLGenerator sqlGenerator = mock(DatabaseSpecificSQLGenerator.class);
     private String executedSql;
 
     @Test
@@ -80,8 +84,34 @@ class JournalEntryRunningBalanceUpdateServiceImplTest {
 
         service.updateRunningBalance();
 
-        verify(jdbcTemplate, times(2)).queryForList(anyString(), (Object) isNull(), (Object) isNull());
+        verify(jdbcTemplate, times(2)).queryForList(anyString(), (Object) isNull());
         verify(jdbcTemplate).query(anyString(), any(RowMapper.class), (Object) isNull());
+    }
+
+    @Test
+    void openingBalanceQueriesAreNotCappedAndPickOneLatestRowPerGroup() throws SQLException {
+        JournalEntryRunningBalanceUpdateService service = service(PostgreSQLTemplates.builder().build(),
+                Date.valueOf(LocalDate.of(2026, 3, 14)));
+
+        service.updateRunningBalance();
+
+        ArgumentCaptor<String> listSql = ArgumentCaptor.forClass(String.class);
+        verify(jdbcTemplate, atLeastOnce()).queryForList(listSql.capture(), any(Object[].class));
+        ArgumentCaptor<String> querySql = ArgumentCaptor.forClass(String.class);
+        verify(jdbcTemplate, atLeastOnce()).query(querySql.capture(), any(RowMapper.class), any(Object[].class));
+        // the organization run loads the organization-wide and the per office/account opening balances
+        assertEquals(2, listSql.getAllValues().size());
+        List<String> all = new ArrayList<>(listSql.getAllValues());
+        all.addAll(querySql.getAllValues());
+        for (String sql : all) {
+            // regression guard for FINERACT-3582: a row cap silently drops opening balances of accounts
+            assertFalse(sql.toLowerCase(Locale.ROOT).contains("limit"), () -> "query must not be capped: " + sql);
+        }
+        for (String sql : listSql.getAllValues()) {
+            String normalized = sql.toLowerCase(Locale.ROOT);
+            assertTrue(normalized.contains("row_number() over (partition by"), () -> "must pick the latest row per group: " + sql);
+            assertTrue(normalized.contains("rn = 1"), () -> "must keep exactly one row per group: " + sql);
+        }
     }
 
     private void assertUpdatesFrom(SQLTemplates templates) throws SQLException {
@@ -92,7 +122,7 @@ class JournalEntryRunningBalanceUpdateServiceImplTest {
 
         assertEquals(EXPECTED_SQL, executedSql);
         verify(statement).setBoolean(1, false);
-        verify(jdbcTemplate, times(2)).queryForList(anyString(), eq(entryDate), eq(entryDate));
+        verify(jdbcTemplate, times(2)).queryForList(anyString(), eq(entryDate));
         verify(jdbcTemplate).query(anyString(), any(RowMapper.class), eq(entryDate));
     }
 
@@ -104,10 +134,9 @@ class JournalEntryRunningBalanceUpdateServiceImplTest {
         when(statement.executeQuery()).thenReturn(resultSet);
         when(resultSet.next()).thenReturn(true, false);
         when(resultSet.getDate(1)).thenReturn(minEntryDate);
-        when(sqlGenerator.limit(anyInt(), anyInt())).thenReturn("");
 
-        return new JournalEntryRunningBalanceUpdateServiceImpl(jdbcTemplate, new SQLQueryFactory(new Configuration(templates), () -> connection),
-                mock(OfficeRepositoryWrapper.class), mock(JournalEntryDataValidator.class), mock(FromJsonHelper.class), sqlGenerator,
-                mock(PlatformSecurityContext.class));
+        return new JournalEntryRunningBalanceUpdateServiceImpl(jdbcTemplate,
+                new SQLQueryFactory(new Configuration(templates), () -> connection), mock(OfficeRepositoryWrapper.class),
+                mock(JournalEntryDataValidator.class), mock(FromJsonHelper.class), mock(PlatformSecurityContext.class));
     }
 }
